@@ -8,7 +8,7 @@ for the fork model, the patch ledger, the release-tag scheme, and the upstream-s
 
 - **`master` mirrors upstream exactly** — never commit fork-only changes to it; syncs are
   fast-forwards.
-- **Patches live on the version-line branch** (currently `1.3.x-arm`; older lines `1.2.x-arm`, `1.1.x-arm`,
+- **Patches live on the version-line branch** (currently `1.4.x-arm`; older lines `1.3.x-arm`, `1.2.x-arm`, `1.1.x-arm`,
   `1.0.x-arm`, `0.16.x-arm`): one commit per patch, linear, so any patch can be
   cherry-picked/backported in isolation. New patches get their own branch + PR targeting the
   active line branch, and a row in the `FORK.md` ledger.
