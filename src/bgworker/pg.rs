@@ -17,6 +17,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions, PgRow},
     AssertSqlSafe, ConnectOptions,
 };
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -137,6 +138,16 @@ impl QueueProvider for PgQueue {
         Ok(Some(
             enqueue_unique(&self.pool, &class, args, tags, priority, &key).await?,
         ))
+    }
+
+    async fn enqueue_batch_unique(
+        &self,
+        class: String,
+        _queue: Option<String>,
+        jobs: Vec<(serde_json::Value, Option<i32>, String)>,
+        tags: Option<Vec<String>>,
+    ) -> Result<Vec<JobId>> {
+        enqueue_batch_unique(&self.pool, &class, jobs, chrono::Utc::now(), tags).await
     }
 
     async fn register_handler(&self, name: String, handler: JobHandler) -> Result<()> {
@@ -588,6 +599,128 @@ pub async fn enqueue_batch(
     }
     tx.commit().await?;
 
+    Ok(ids)
+}
+
+/// Enqueue multiple unique jobs in a single atomic batch.
+///
+/// Follows the same uniqueness contract as [`enqueue_unique`]: any entry whose
+/// `(name, key)` already has a queued job is skipped and receives that queued
+/// job's ID. Duplicate keys within `jobs` also collapse to one queued job, and
+/// the returned IDs are in the same order as `jobs`.
+///
+/// # Errors
+///
+/// This function will return an error if it fails
+pub async fn enqueue_batch_unique(
+    pool: &PgPool,
+    name: &str,
+    jobs: Vec<(JobData, Option<i32>, String)>,
+    run_at: DateTime<Utc>,
+    tags: Option<Vec<String>>,
+) -> Result<Vec<JobId>> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut key_order = Vec::with_capacity(jobs.len());
+    let mut unique_jobs = Vec::with_capacity(jobs.len());
+    let mut seen = HashSet::with_capacity(jobs.len());
+    for (data, priority, key) in jobs {
+        key_order.push(key.clone());
+        if seen.insert(key.clone()) {
+            unique_jobs.push((data, priority, key));
+        }
+    }
+
+    let tags_json = match &tags {
+        Some(tags) => Some(serde_json::to_value(tags)?),
+        None => None,
+    };
+    let queued_status = JobStatus::Queued.to_string();
+    let mut resolved: HashMap<String, JobId> = HashMap::with_capacity(unique_jobs.len());
+
+    debug!(
+        count = unique_jobs.len(),
+        job_name = %name,
+        run_at = %run_at,
+        tags = ?tags,
+        "Batch enqueueing unique jobs"
+    );
+    let mut tx = pool.begin().await?;
+    for chunk in unique_jobs.chunks(ENQUEUE_BATCH_CHUNK_SIZE) {
+        let mut pending: Vec<&(JobData, Option<i32>, String)> = chunk.iter().collect();
+        // A worker can take an existing queued job between the insert and the
+        // lookup, leaving nothing queued under that key; the second pass then
+        // inserts it.
+        for _ in 0..2 {
+            if pending.is_empty() {
+                break;
+            }
+            let mut query_builder = sqlx::query_builder::QueryBuilder::<sqlx::Postgres>::new(
+                "INSERT INTO pg_loco_queue (id, task_data, name, run_at, interval, tags, priority, unique_key) ",
+            );
+            query_builder.push_values(pending.iter(), |mut b, (data, priority, key)| {
+                let id = Ulid::new().to_string();
+                b.push_bind(id)
+                    .push_bind(data.clone())
+                    .push_bind(name.to_string())
+                    .push_bind(run_at)
+                    .push_bind(None::<i64>)
+                    .push_bind(tags_json.clone())
+                    .push_bind(priority.unwrap_or(0))
+                    .push_bind(key.clone());
+            });
+            query_builder.push(format!(
+                " ON CONFLICT (name, unique_key) WHERE {UNIQUE_QUEUED} DO NOTHING RETURNING unique_key, id"
+            ));
+
+            let inserted: Vec<(String, String)> =
+                query_builder.build_query_as().fetch_all(&mut *tx).await?;
+            for (key, id) in inserted {
+                resolved.insert(key, id);
+            }
+
+            let missing_keys: Vec<String> = pending
+                .iter()
+                .filter(|(_, _, key)| !resolved.contains_key(key))
+                .map(|(_, _, key)| key.clone())
+                .collect();
+            if !missing_keys.is_empty() {
+                let existing: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT unique_key, id FROM pg_loco_queue \
+                     WHERE name = $1 AND status = $2 AND unique_key = ANY($3)",
+                )
+                .bind(name)
+                .bind(&queued_status)
+                .bind(&missing_keys)
+                .fetch_all(&mut *tx)
+                .await?;
+                for (key, id) in existing {
+                    resolved.insert(key, id);
+                }
+            }
+
+            pending.retain(|(_, _, key)| !resolved.contains_key(key));
+        }
+
+        if !pending.is_empty() {
+            return Err(crate::Error::string(&format!(
+                "could not enqueue unique batch for `{name}`"
+            )));
+        }
+    }
+    tx.commit().await?;
+
+    let mut ids = Vec::with_capacity(key_order.len());
+    for key in key_order {
+        let id = resolved.get(&key).cloned().ok_or_else(|| {
+            crate::Error::string(&format!(
+                "could not resolve unique job `{name}` with key `{key}`"
+            ))
+        })?;
+        ids.push(id);
+    }
     Ok(ids)
 }
 
@@ -2000,6 +2133,67 @@ mod tests {
         assert_ne!(first, other_key);
         assert_ne!(first, other_worker);
         assert_eq!(get_all_jobs(&pool).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn enqueue_batch_unique_collapses_queued_and_in_batch_duplicates() {
+        let (pool, _container) = setup_pg_test().await;
+
+        let existing = enqueue_unique(
+            &pool,
+            "Sync",
+            serde_json::json!({"n": 0}),
+            None,
+            None,
+            "account:1",
+        )
+        .await
+        .unwrap();
+
+        let ids = enqueue_batch_unique(
+            &pool,
+            "Sync",
+            vec![
+                (serde_json::json!({"n": 1}), None, "account:1".to_string()),
+                (
+                    serde_json::json!({"n": 2}),
+                    Some(3),
+                    "account:2".to_string(),
+                ),
+                (serde_json::json!({"n": 3}), None, "account:2".to_string()),
+                (serde_json::json!({"n": 4}), None, "account:3".to_string()),
+            ],
+            Utc::now(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(ids.len(), 4);
+        assert_eq!(ids[0], existing);
+        assert_eq!(ids[1], ids[2]);
+        assert_ne!(ids[1], existing);
+        assert_ne!(ids[3], ids[1]);
+        assert_eq!(get_all_jobs(&pool).await.len(), 3);
+
+        let running = dequeue(&pool, &[]).await.unwrap().expect("job is due");
+        assert_eq!(running.id, ids[1]); // priority 3 dequeues first
+
+        let after = enqueue_batch_unique(
+            &pool,
+            "Sync",
+            vec![
+                (serde_json::json!({"n": 5}), None, "account:2".to_string()),
+                (serde_json::json!({"n": 6}), None, "account:3".to_string()),
+            ],
+            Utc::now(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_ne!(after[0], ids[1]);
+        assert_eq!(after[1], ids[3]);
+        assert_eq!(get_all_jobs(&pool).await.len(), 4);
     }
 
     #[tokio::test]

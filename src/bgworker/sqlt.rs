@@ -17,6 +17,7 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow},
     AssertSqlSafe, ConnectOptions, QueryBuilder,
 };
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -139,6 +140,16 @@ impl QueueProvider for SqliteQueue {
         Ok(Some(
             enqueue_unique(&self.pool, &class, args, tags, priority, &key).await?,
         ))
+    }
+
+    async fn enqueue_batch_unique(
+        &self,
+        class: String,
+        _queue: Option<String>,
+        jobs: Vec<(serde_json::Value, Option<i32>, String)>,
+        tags: Option<Vec<String>>,
+    ) -> Result<Vec<JobId>> {
+        enqueue_batch_unique(&self.pool, &class, jobs, tags).await
     }
 
     async fn register_handler(&self, name: String, handler: JobHandler) -> Result<()> {
@@ -601,6 +612,118 @@ pub async fn enqueue_batch(
     }
     tx.commit().await?;
 
+    Ok(ids)
+}
+
+/// Enqueue multiple unique jobs in a single atomic batch.
+///
+/// Follows the same uniqueness contract as [`enqueue_unique`]: any entry whose
+/// `(name, key)` already has a queued job is skipped and receives that queued
+/// job's ID. Duplicate keys within `jobs` also collapse to one queued job, and
+/// the returned IDs are in the same order as `jobs`.
+///
+/// # Errors
+///
+/// This function will return an error if it fails
+pub async fn enqueue_batch_unique(
+    pool: &SqlitePool,
+    name: &str,
+    jobs: Vec<(JobData, Option<i32>, String)>,
+    tags: Option<Vec<String>>,
+) -> Result<Vec<JobId>> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut key_order = Vec::with_capacity(jobs.len());
+    let mut unique_jobs = Vec::with_capacity(jobs.len());
+    let mut seen = HashSet::with_capacity(jobs.len());
+    for (data, priority, key) in jobs {
+        key_order.push(key.clone());
+        if seen.insert(key.clone()) {
+            unique_jobs.push((data, priority, key));
+        }
+    }
+
+    let run_at = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let tags_json = match &tags {
+        Some(tags) => Some(serde_json::to_value(tags)?),
+        None => None,
+    };
+    let queued_status = JobStatus::Queued.to_string();
+    let mut resolved: HashMap<String, JobId> = HashMap::with_capacity(unique_jobs.len());
+
+    debug!(
+        count = unique_jobs.len(),
+        job_name = %name,
+        run_at = %run_at,
+        tags = ?tags,
+        "Batch enqueueing unique jobs"
+    );
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    for chunk in unique_jobs.chunks(ENQUEUE_BATCH_CHUNK_SIZE) {
+        let mut query_builder = QueryBuilder::<sqlx::Sqlite>::new(
+            "INSERT INTO sqlt_loco_queue (id, task_data, name, run_at, interval, tags, priority, unique_key) ",
+        );
+        query_builder.push_values(chunk.iter(), |mut b, (data, priority, key)| {
+            let id = Ulid::new().to_string();
+            b.push_bind(id)
+                .push_bind(data.clone())
+                .push_bind(name.to_string())
+                .push_bind(run_at.clone())
+                .push_bind(None::<i64>)
+                .push_bind(tags_json.clone())
+                .push_bind(priority.unwrap_or(0))
+                .push_bind(key.clone());
+        });
+        query_builder.push(format!(
+            " ON CONFLICT (name, unique_key) WHERE {UNIQUE_QUEUED} DO NOTHING RETURNING unique_key, id"
+        ));
+
+        let inserted: Vec<(String, String)> =
+            query_builder.build_query_as().fetch_all(&mut *tx).await?;
+        for (key, id) in inserted {
+            resolved.insert(key, id);
+        }
+
+        let missing_keys: Vec<&String> = chunk
+            .iter()
+            .filter(|(_, _, key)| !resolved.contains_key(key))
+            .map(|(_, _, key)| key)
+            .collect();
+        if !missing_keys.is_empty() {
+            let mut select_builder = QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT unique_key, id FROM sqlt_loco_queue WHERE name = ",
+            );
+            select_builder
+                .push_bind(name)
+                .push(" AND status = ")
+                .push_bind(&queued_status)
+                .push(" AND unique_key IN (");
+            let mut separated = select_builder.separated(", ");
+            for key in &missing_keys {
+                separated.push_bind(*key);
+            }
+            separated.push_unseparated(")");
+
+            let existing: Vec<(String, String)> =
+                select_builder.build_query_as().fetch_all(&mut *tx).await?;
+            for (key, id) in existing {
+                resolved.insert(key, id);
+            }
+        }
+    }
+    tx.commit().await?;
+
+    let mut ids = Vec::with_capacity(key_order.len());
+    for key in key_order {
+        let id = resolved.get(&key).cloned().ok_or_else(|| {
+            crate::Error::string(&format!(
+                "could not resolve unique job `{name}` with key `{key}`"
+            ))
+        })?;
+        ids.push(id);
+    }
     Ok(ids)
 }
 
@@ -2321,6 +2444,68 @@ mod tests {
         assert_ne!(first, other_key);
         assert_ne!(first, other_worker);
         assert_eq!(get_all_jobs(&pool).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn enqueue_batch_unique_collapses_queued_and_in_batch_duplicates() {
+        let (_tree, pool) = fresh_queue().await;
+
+        let existing = enqueue_unique(
+            &pool,
+            "Sync",
+            serde_json::json!({"n": 0}),
+            None,
+            None,
+            "account:1",
+        )
+        .await
+        .unwrap();
+
+        let ids = enqueue_batch_unique(
+            &pool,
+            "Sync",
+            vec![
+                (serde_json::json!({"n": 1}), None, "account:1".to_string()),
+                (
+                    serde_json::json!({"n": 2}),
+                    Some(3),
+                    "account:2".to_string(),
+                ),
+                (serde_json::json!({"n": 3}), None, "account:2".to_string()),
+                (serde_json::json!({"n": 4}), None, "account:3".to_string()),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(ids.len(), 4);
+        assert_eq!(ids[0], existing);
+        assert_eq!(ids[1], ids[2]);
+        assert_ne!(ids[1], existing);
+        assert_ne!(ids[3], ids[1]);
+        assert_eq!(get_all_jobs(&pool).await.len(), 3);
+
+        // Once the queued job for account:1 is dequeued (processing), a new
+        // batch inserts a fresh job for account:1 while still collapsing
+        // account:2.
+        let running = dequeue(&pool, &[]).await.unwrap().expect("job is due");
+        assert_eq!(running.id, ids[1]); // priority 3 dequeues first
+
+        let after = enqueue_batch_unique(
+            &pool,
+            "Sync",
+            vec![
+                (serde_json::json!({"n": 5}), None, "account:2".to_string()),
+                (serde_json::json!({"n": 6}), None, "account:3".to_string()),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_ne!(after[0], ids[1]);
+        assert_eq!(after[1], ids[3]);
+        assert_eq!(get_all_jobs(&pool).await.len(), 4);
     }
 
     #[tokio::test]
