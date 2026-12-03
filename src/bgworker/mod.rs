@@ -245,6 +245,27 @@ pub trait QueueProvider: Send + Sync {
         )))
     }
 
+    /// Adds multiple jobs in one batch, skipping any whose `(class, key)`
+    /// already has a queued job and returning the queued job's ID for each
+    /// entry in input order. See [`Queue::enqueue_batch_unique`] for the full
+    /// contract.
+    ///
+    /// # Errors
+    /// The default implementation always errors: the provider does not
+    /// support unique batch jobs.
+    async fn enqueue_batch_unique(
+        &self,
+        class: String,
+        _queue: Option<String>,
+        _jobs: Vec<(JsonValue, Option<i32>, String)>,
+        _tags: Option<Vec<String>>,
+    ) -> Result<Vec<JobId>> {
+        Err(Error::string(&format!(
+            "{} does not support unique batch jobs (worker `{class}`)",
+            self.describe()
+        )))
+    }
+
     /// Registers a pre-erased job handler under `name`.
     ///
     /// # Errors
@@ -424,6 +445,16 @@ impl QueueProvider for NoopQueue {
         _key: String,
     ) -> Result<Option<String>> {
         Ok(None)
+    }
+
+    async fn enqueue_batch_unique(
+        &self,
+        _class: String,
+        _queue: Option<String>,
+        _jobs: Vec<(JsonValue, Option<i32>, String)>,
+        _tags: Option<Vec<String>>,
+    ) -> Result<Vec<JobId>> {
+        Ok(Vec::new())
     }
 
     async fn register_handler(&self, _name: String, _handler: JobHandler) -> Result<()> {
@@ -724,6 +755,45 @@ impl Queue {
                 priority,
                 key,
             )
+            .await
+    }
+
+    /// Add multiple jobs in one batch, skipping any whose `(class, key)` is
+    /// already queued and returning the queued job's ID for each entry in input
+    /// order.
+    ///
+    /// Follows the same uniqueness contract as [`Queue::enqueue_unique`]: only
+    /// jobs still waiting (`queued`) count as duplicates. Duplicate keys within
+    /// the same batch also collapse to one queued job, and every matching entry
+    /// receives that job's ID.
+    ///
+    /// Supported by the Postgres and `SQLite` providers.
+    ///
+    /// # Errors
+    ///
+    /// This function will return an error if serialization or the batch
+    /// enqueue operation fails, or if the provider does not support unique
+    /// batch jobs.
+    pub async fn enqueue_batch_unique<A: Serialize + Send + Sync>(
+        &self,
+        class: String,
+        queue: Option<String>,
+        jobs: Vec<(A, Option<i32>, String)>,
+        tags: Option<Vec<String>>,
+    ) -> Result<Vec<JobId>> {
+        tracing::debug!(
+            worker = class,
+            queue = ?queue,
+            tags = ?tags,
+            count = jobs.len(),
+            "Enqueuing unique background job batch"
+        );
+        let serialized = jobs
+            .into_iter()
+            .map(|(args, priority, key)| Ok((serde_json::to_value(args)?, priority, key)))
+            .collect::<Result<Vec<_>>>()?;
+        self.0
+            .enqueue_batch_unique(class, queue, serialized, tags)
             .await
     }
 
@@ -1161,6 +1231,70 @@ pub trait BackgroundWorker<A: Send + Sync + serde::Serialize + 'static>: Send + 
         Ok(job_ids)
     }
 
+    /// Enqueue (or run) multiple unique jobs at once at the default priority,
+    /// returning the ID of whichever job is queued for each entry in input
+    /// order.
+    ///
+    /// Convenience wrapper over
+    /// [`BackgroundWorker::perform_all_later_unique_with_priority`] with no
+    /// explicit priority for any job.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`BackgroundWorker::perform_all_later_unique_with_priority`].
+    async fn perform_all_later_unique(
+        ctx: &AppContext,
+        jobs: Vec<(A, String)>,
+    ) -> crate::Result<Vec<String>>
+    where
+        Self: Sized,
+    {
+        let jobs = jobs
+            .into_iter()
+            .map(|(args, key)| (args, None, key))
+            .collect();
+        Self::perform_all_later_unique_with_priority(ctx, jobs).await
+    }
+
+    /// Enqueue (or run) multiple unique jobs at once, each with its own
+    /// priority and unique key, returning the ID of whichever job is queued for
+    /// each entry in input order. See [`Queue::enqueue_batch_unique`] for the
+    /// uniqueness contract.
+    ///
+    /// In `ForegroundBlocking` and `BackgroundAsync` modes nothing is queued,
+    /// so the jobs run as with
+    /// [`BackgroundWorker::perform_all_later_with_priority`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`BackgroundWorker::perform_all_later_with_priority`], plus an
+    /// error when the queue provider does not support unique batch jobs.
+    async fn perform_all_later_unique_with_priority(
+        ctx: &AppContext,
+        jobs: Vec<(A, Option<i32>, String)>,
+    ) -> crate::Result<Vec<String>>
+    where
+        Self: Sized,
+    {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !matches!(ctx.config.workers.mode, WorkerMode::BackgroundQueue) {
+            let plain = jobs
+                .into_iter()
+                .map(|(args, priority, _key)| (args, priority))
+                .collect();
+            return Self::perform_all_later_with_priority(ctx, plain).await;
+        }
+        let Some(p) = &ctx.queue_provider else {
+            return Err(Error::QueueProviderMissing);
+        };
+        let tags = Self::tags();
+        let tags_option = if tags.is_empty() { None } else { Some(tags) };
+        p.enqueue_batch_unique(Self::class_name(), Self::queue(), jobs, tags_option)
+            .await
+    }
+
     async fn perform(&self, args: A) -> crate::Result<()>;
 }
 
@@ -1583,6 +1717,75 @@ mod tests {
             assert_eq!(job.status, JobStatus::Queued);
             assert_eq!(job.priority, expected_priority);
             assert_eq!(job.tags, Some(vec!["batch".to_string()]));
+        }
+    }
+
+    #[tokio::test]
+    async fn perform_all_later_unique_deduplicates_in_background_queue_mode() {
+        struct UniqueBatchWorker;
+        #[async_trait]
+        impl BackgroundWorker<serde_json::Value> for UniqueBatchWorker {
+            fn tags() -> Vec<String> {
+                vec!["imports".to_string()]
+            }
+            fn build(_ctx: &AppContext) -> Self {
+                Self
+            }
+            async fn perform(&self, _args: serde_json::Value) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let tree_fs = tree_fs::TreeBuilder::default()
+            .drop(true)
+            .create()
+            .expect("create temp folder");
+        let queue = Arc::new(sqlite_queue(tree_fs.root.as_path()).await);
+
+        let mut ctx = tests_cfg::app::get_app_context().await;
+        ctx.config.workers.mode = WorkerMode::BackgroundQueue;
+        ctx.queue_provider = Some(queue.clone());
+
+        assert!(
+            UniqueBatchWorker::perform_all_later_unique(&ctx, Vec::new())
+                .await
+                .expect("empty unique batch")
+                .is_empty()
+        );
+
+        let first = UniqueBatchWorker::perform_all_later_unique_with_priority(
+            &ctx,
+            vec![
+                (serde_json::json!({"id": 1}), None, "inst:1".to_string()),
+                (serde_json::json!({"id": 2}), Some(5), "inst:2".to_string()),
+                (serde_json::json!({"id": 1}), Some(9), "inst:1".to_string()),
+            ],
+        )
+        .await
+        .expect("first unique batch");
+        assert_eq!(first.len(), 3);
+        assert_eq!(first[0], first[2]);
+        assert_ne!(first[0], first[1]);
+
+        let second = UniqueBatchWorker::perform_all_later_unique(
+            &ctx,
+            vec![
+                (serde_json::json!({"id": 2}), "inst:2".to_string()),
+                (serde_json::json!({"id": 3}), "inst:3".to_string()),
+            ],
+        )
+        .await
+        .expect("second unique batch");
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0], first[1]);
+        assert_ne!(second[1], first[0]);
+        assert_ne!(second[1], first[1]);
+
+        let jobs = queue.get_jobs(None, None).await.expect("get jobs");
+        assert_eq!(jobs.len(), 3);
+        for job in &jobs {
+            assert_eq!(job.name, "UniqueBatchWorker");
+            assert_eq!(job.tags, Some(vec!["imports".to_string()]));
         }
     }
 
