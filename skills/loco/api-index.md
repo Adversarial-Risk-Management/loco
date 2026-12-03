@@ -296,6 +296,8 @@ since they restate the trait's own API.
 - `fn` **max_retries**`() -> u32` — How many times a queue provider re-runs a failed job before marking it
 - `fn` **perform**`(self: &Self, args: A) -> Pin<Box<dyn Future + Send>>`
 - `fn` **perform_all_later**`(ctx: &AppContext, args_list: Vec<A>) -> Pin<Box<dyn Future + Send>> where Self: Sized` — Enqueue (or run) multiple jobs at once at the default priority and
+- `fn` **perform_all_later_unique**`(ctx: &AppContext, jobs: Vec<(A, String)>) -> Pin<Box<dyn Future + Send>> where Self: Sized` — Enqueue (or run) multiple unique jobs at once at the default priority,
+- `fn` **perform_all_later_unique_with_priority**`(ctx: &AppContext, jobs: Vec<(A, Option<i32>, String)>) -> Pin<Box<dyn Future + Send>> where Self: Sized` — Enqueue (or run) multiple unique jobs at once, each with its own
 - `fn` **perform_all_later_with_priority**`(ctx: &AppContext, jobs: Vec<(A, Option<i32>)>) -> Pin<Box<dyn Future + Send>> where Self: Sized` — Enqueue (or run) multiple jobs at once, each with its own priority,
 - `fn` **perform_later**`(ctx: &AppContext, args: A) -> Pin<Box<dyn Future + Send>> where Self: Sized` — Enqueue (or run) the job at the default priority and return its ID
 - `fn` **perform_later_unique**`(ctx: &AppContext, args: A, key: String) -> Pin<Box<dyn Future + Send>> where Self: Sized` — Enqueue the job unless one with the same `key` is already waiting, and
@@ -342,6 +344,7 @@ since they restate the trait's own API.
 - `fn` **empty**`() -> Self` — A [`Queue`] with no configured provider. Replaces the old
 - `fn` **enqueue**`(self: &Self, class: String, queue: Option<String>, args: A, tags: Option<Vec<String>>, priority: Option<i32>) -> Result<Option<String>>` — Add a job to the queue
 - `fn` **enqueue_batch**`(self: &Self, class: String, queue: Option<String>, jobs: Vec<(A, Option<i32>)>, tags: Option<Vec<String>>) -> Result<Vec<JobId>>` — Add multiple jobs to the queue in a single batch operation, returning
+- `fn` **enqueue_batch_unique**`(self: &Self, class: String, queue: Option<String>, jobs: Vec<(A, Option<i32>, String)>, tags: Option<Vec<String>>) -> Result<Vec<JobId>>` — Add multiple jobs in one batch, skipping any whose `(class, key)` is
 - `fn` **enqueue_unique**`(self: &Self, class: String, queue: Option<String>, args: A, tags: Option<Vec<String>>, priority: Option<i32>, key: String) -> Result<Option<String>>` — Add a job unless one with the same `class` and `key` is already
 - `fn` **from_provider**`(provider: Arc<dyn QueueProvider>) -> Self` — Wraps a third-party (or built-in) [`QueueProvider`] as a [`Queue`]
 - `fn` **import**`(self: &Self, path: &Path) -> Result<()>` — Imports jobs from a JSON or legacy YAML file into the configured queue provider
@@ -364,6 +367,7 @@ since they restate the trait's own API.
 - `fn` **describe**`(self: &Self) -> String` — A short, human-readable description of this provider
 - `fn` **enqueue**`(self: &Self, class: String, queue: Option<String>, args: JsonValue, tags: Option<Vec<String>>, priority: Option<i32>) -> Pin<Box<dyn Future + Send>>` — Add a job to the queue. See [`Queue::enqueue`] for the full contract
 - `fn` **enqueue_batch**`(self: &Self, class: String, queue: Option<String>, jobs: Vec<(JsonValue, Option<i32>)>, tags: Option<Vec<String>>) -> Pin<Box<dyn Future + Send>>` — Add multiple jobs to the queue in one batch. See [`Queue::enqueue_batch`]
+- `fn` **enqueue_batch_unique**`(self: &Self, class: String, _queue: Option<String>, _jobs: Vec<(JsonValue, Option<i32>, String)>, _tags: Option<Vec<String>>) -> Pin<Box<dyn Future + Send>>` — Adds multiple jobs in one batch, skipping any whose `(class, key)`
 - `fn` **enqueue_unique**`(self: &Self, class: String, _queue: Option<String>, _args: JsonValue, _tags: Option<Vec<String>>, _priority: Option<i32>, _key: String) -> Pin<Box<dyn Future + Send>>` — Adds a job unless a queued job with the same `class` and `key` already
 - `fn` **get_jobs**`(self: &Self, status: Option<&Vec<JobStatus>>, age_days: Option<i64>) -> Pin<Box<dyn Future + Send>>` — Retrieves jobs from this provider, optionally filtered
 - `fn` **ping**`(self: &Self) -> Pin<Box<dyn Future + Send>>` — Pings this provider
@@ -391,6 +395,7 @@ since they restate the trait's own API.
 - `fn` **create_provider**`(qcfg: &PostgresQueueConfig) -> Result<Queue>` — Create this provider
 - `fn` **enqueue**`(pool: &PgPool, name: &str, data: JobData, run_at: DateTime<Utc>, interval: Option<Duration>, tags: Option<Vec<String>>, priority: Option<i32>) -> Result<JobId>` — Add a job
 - `fn` **enqueue_batch**`(pool: &PgPool, name: &str, jobs: Vec<(JobData, Option<i32>)>, run_at: DateTime<Utc>, tags: Option<Vec<String>>) -> Result<Vec<JobId>>` — Enqueue multiple jobs in a single atomic batch
+- `fn` **enqueue_batch_unique**`(pool: &PgPool, name: &str, jobs: Vec<(JobData, Option<i32>, String)>, run_at: DateTime<Utc>, tags: Option<Vec<String>>) -> Result<Vec<JobId>>` — Enqueue multiple unique jobs in a single atomic batch
 - `fn` **enqueue_unique**`(pool: &PgPool, name: &str, data: JobData, tags: Option<Vec<String>>, priority: Option<i32>, key: &str) -> Result<JobId>` — Add a job unless a queued job with the same `name` and `key` exists, and
 - `fn` **get_jobs**`(pool: &PgPool, status: Option<&Vec<JobStatus>>, age_days: Option<i64>) -> Result<Vec<Job>>` — Retrieves a list of jobs from the `pg_loco_queue` table in the database
 - `fn` **initialize_database**`(pool: &PgPool) -> Result<()>` — Initialize job tables
@@ -435,6 +440,7 @@ since they restate the trait's own API.
 - `fn` **create_provider**`(qcfg: &SqliteQueueConfig) -> Result<Queue>` — Create this provider
 - `fn` **enqueue**`(pool: &SqlitePool, name: &str, data: JobData, run_at: DateTime<Utc>, interval: Option<Duration>, tags: Option<Vec<String>>, priority: Option<i32>) -> Result<JobId>` — Add a job
 - `fn` **enqueue_batch**`(pool: &SqlitePool, name: &str, jobs: Vec<(JobData, Option<i32>)>, tags: Option<Vec<String>>) -> Result<Vec<JobId>>` — Enqueue multiple jobs in a single atomic batch
+- `fn` **enqueue_batch_unique**`(pool: &SqlitePool, name: &str, jobs: Vec<(JobData, Option<i32>, String)>, tags: Option<Vec<String>>) -> Result<Vec<JobId>>` — Enqueue multiple unique jobs in a single atomic batch
 - `fn` **enqueue_unique**`(pool: &SqlitePool, name: &str, data: JobData, tags: Option<Vec<String>>, priority: Option<i32>, key: &str) -> Result<JobId>` — Add a job unless a queued job with the same `name` and `key` exists, and
 - `fn` **get_jobs**`(pool: &SqlitePool, status: Option<&Vec<JobStatus>>, age_days: Option<i64>) -> Result<Vec<Job>>` — Retrieves a list of jobs from the `sqlt_loco_queue` table in the database
 - `fn` **initialize_database**`(pool: &SqlitePool) -> Result<()>` — Initialize job tables
